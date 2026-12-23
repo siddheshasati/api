@@ -1,0 +1,122 @@
+--- DataSense_Central/dsc/onboard.py	2026-11-26 10:23:24.000000000 +0530
++++ DataSense_Central/dsc/onboard.py	2026-12-23 18:18:28.104744100 +0530
+@@ -171,8 +171,13 @@
+         t.monthly = bool(len(ser.dropna()) and (ser.dropna().dt.day == 1).mean() > 0.99)
+ 
+ 
+-def find_joins(tables: list[Table]) -> tuple[dict, dict]:
+-    """child.column -> parent table (by name, else by matching values); and self-references (trees)."""
++def find_joins(tables: list[Table], min_match: float = 0.98, hits: dict | None = None) -> tuple[dict, dict]:
++    """child.column -> parent table (by name, else by matching values); and self-references (trees).
++
++    DS-FIX-MINMATCH (2026-12-23): `min_match` is the share of a column's distinct codes that must be found in the
++    other table's key for a link by NAME (default 0.98, as before). Real DWH data has old products and closed
++    branches, so 0.95 may be needed. A link by matching values alone (names differ) still needs 100%.
++    `hits`, if given, receives the match share of every link found (for REVIEW.md)."""
+     by_key = {t.name: t for t in tables if t.key}
+     joins, trees = {}, {}
+     for t in tables:
+@@ -195,20 +200,35 @@
+                 keys = set(p.df[p.key].astype(str))
+                 hit = sample.isin(keys).mean()
+                 named = low(c) == low(p.key) or low(c).endswith(low(p.key)) or low(p.key).endswith(low(c))
+-                if hit > 0.98 and (named or (col.kind == "id" and hit == 1.0 and len(sample) > 5)):
++                if hit > min_match and (named or (col.kind == "id" and hit == 1.0 and len(sample) > 5)):  # DS-FIX-MINMATCH
+                     score = (named, hit, -len(keys))
+                     if best is None or score > best[0]:
+                         best = (score, p.name)
+             if best:
+                 joins[f"{t.name}.{c}"] = best[1]
++                if hits is not None:                                # DS-FIX-MINMATCH
++                    hits[f"{t.name}.{c}"] = best[0][1]
+     return joins, trees
+ 
+ 
+-def classify(tables: list[Table], joins: dict) -> Table:
++def classify(tables: list[Table], joins: dict, main: str | None = None) -> Table:
++    """DS-FIX-MINMATCH (2026-12-23): `main` names the main fact table (e.g. fact_login). Without it the largest
++    daily fact is taken, as before; that can pick a table whose dates run into the future (due dates)."""
+     parents = set(joins.values())
+     for t in tables:
+         out = [j for j in joins if j.startswith(t.name + ".")]
+         t.role = "fact" if t.date and (t.name not in parents or not t.key) and out else "dim"
++    if main:                                                        # DS-FIX-MINMATCH
++        m = next((t for t in tables if t.name == slug(main)), None)
++        if m is None:
++            raise SystemExit(f"--main {main}: no such table. Tables: {', '.join(t.name for t in tables)}")
++        if not m.date:
++            raise SystemExit(f"--main {main}: it has no date column, so it cannot be the main fact.")
++        if not [j for j in joins if j.startswith(m.name + ".")]:
++            raise SystemExit(f"--main {main}: none of its columns links to another table's key (try a lower "
++                             f"--min-match, or check the codes against the master tables).")
++        m.role = "fact"
++        return m
+     facts = [t for t in tables if t.role == "fact"]
+     if not facts:
+         raise SystemExit("No fact table found: a fact has a date column and points at other tables.")
+@@ -244,13 +264,15 @@
+ 
+ 
+ # --------------------------------------------------------------------------- the draft
+-def draft(folder: Path, out_root: Path, name: str | None = None, fy_start: int = 4) -> dict:
++def draft(folder: Path, out_root: Path, name: str | None = None, fy_start: int = 4,
++          main: str | None = None, min_match: float = 0.98) -> dict:     # DS-FIX-MINMATCH: main, min_match
+     tables = load_tables(folder)
+     by = {t.name: t for t in tables}
+     find_keys(tables)
+     find_dates(tables)
+-    joins, trees = find_joins(tables)
+-    main = classify(tables, joins)
++    join_match: dict = {}
++    joins, trees = find_joins(tables, min_match, join_match)
++    main = classify(tables, joins, main)
+     notes: list[str] = []
+     reach = reachable(main.name, joins)
+ 
+@@ -525,7 +547,8 @@
+                                                                                      "ytd": {}}, "metrics": metrics},
+              "insights.yaml": {"insights": ins}}
+     review = {"tables": notes, "metrics": notes_m, "headline": headline, "swing": swing, "joins": joins,
+-              "trees": trees, "main": main.name, "sampled": [x.file for x in tables if x.sampled]}
++              "trees": trees, "main": main.name, "sampled": [x.file for x in tables if x.sampled],
++              "join_match": join_match}                             # DS-FIX-MINMATCH
+     return {"files": files, "review": review}
+ 
+ 
+@@ -624,7 +647,10 @@
+     if r.get("sampled"):
+         lines += ["", f"Profiled from their first {MAX_PROFILE_ROWS:,} rows (larger tables): "
+                   f"{', '.join(r['sampled'])}. Thresholds come from those rows; check them in the Rule lab."]
+-    lines += ["", "## Joins", ""] + [f"- `{k}` → `{v}`" for k, v in r["joins"].items()]
++    jm = r.get("join_match") or {}                                  # DS-FIX-MINMATCH: show each link's match
++    lines += ["", "## Joins", ""] + [f"- `{k}` → `{v}`" + (f" ({jm[k]:.1%} of its codes found"
++                                     + ("; the rest count under a blank" if jm[k] < 1 else "") + ")" if k in jm else "")
++                                     for k, v in r["joins"].items()]
+     lines += ["", "## Metrics", "", f"- Headline metric: `{r['headline']}` (change rules use it)",
+               f"- Change rules fire at ±{r['swing']}%: the usual month-on-month swing (90th percentile) in this data"]
+     lines += [f"- {n}" for n in r["metrics"]]
+--- DataSense_Central/dsc/__main__.py	2026-12-04 10:44:50.000000000 +0530
++++ DataSense_Central/dsc/__main__.py	2026-12-23 18:18:28.105314554 +0530
+@@ -46,7 +46,11 @@
+     if (out / "config").exists() and not args.force:
+         print(f"{out / 'config'} exists: use --force to replace it (your edits there would be lost).")
+         return 1
+-    result = draft(Path(args.data), out, args.name, args.fy_start)
++    if not 0.5 <= args.min_match <= 1:                              # DS-FIX-MINMATCH
++        print("--min-match must be between 0.5 and 1 (e.g. 0.95)")
++        return 1
++    result = draft(Path(args.data), out, args.name, args.fy_start, args.main, args.min_match)
++    print(f"  main fact: {result['review']['main']}")
+     write(result, out)
+     f = result["files"]
+     print(f"Drafted {out / 'config'}: {len(f['entities.yaml']['entity_types'])} entity types, "
+@@ -322,6 +326,9 @@
+     o.add_argument("--fy-start", type=int, default=4, help="first month of the financial year (default April)")
+     o.add_argument("--preview", action="store_true", help="run the draft once and list what it finds")
+     o.add_argument("--force", action="store_true")
++    o.add_argument("--main", default=None, help="the main fact table, e.g. fact_login (default: the largest)")  # DS-FIX-MINMATCH
++    o.add_argument("--min-match", type=float, default=0.98,                                                      # DS-FIX-MINMATCH
++                   help="share of a column's codes that must be found in the other table to link them (default 0.98)")
+     r = sub.add_parser("run")
+     r.add_argument("--as-of", default=None)
+     b = sub.add_parser("backfill")
