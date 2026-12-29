@@ -1,0 +1,26 @@
+# relationships.yaml for the retail demo workspace (DataSense_Central\workspaces\retail\).
+# What the setup assistant (python -m dsc onboard) and the console's Data model page use instead of guessing.
+# Written on 29 Dec 2026 from the reviewed config in use (config\source.yaml joins, entities.yaml staff tree), with
+# the table names as they are in the gold folder (dim_staff, dim_store, dim_product, dim_customer; the config calls
+# them staff, store, product, customer). It changes nothing by itself: the reviewed config stays as it is.
+#
+# Do NOT run onboard --force on this workspace: it would replace the reviewed config and its two plugin rules.
+
+main: fact_sales                          # one row per order line; its date decides "today"
+
+dates:
+  fact_sales: order_date
+  fact_store_target: target_month         # monthly store targets
+
+links:                                    # child table.column: master table.key
+  fact_sales.store_id: dim_store.store_id
+  fact_sales.sku: dim_product.sku
+  fact_sales.customer_id: dim_customer.customer_id
+  fact_store_target.store_id: dim_store.store_id
+  dim_store.manager_id: dim_staff.staff_id                    # the store manager
+
+reporting_line:
+  dim_staff: manager_id                   # Regional > Area > Store Manager
+
+guess_others: false                       # the six tables above are all of gold: nothing else to guess
+not_links: []
