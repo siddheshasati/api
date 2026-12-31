@@ -1,0 +1,31 @@
+# relationships.yaml for the insurance workspace (DataSense_Central\workspaces\insurance\).
+# What the setup assistant (python -m dsc onboard) and the console's Data model page use instead of guessing.
+# Written on 29 Dec 2026 from the reviewed config in use (config\source.yaml joins, entities.yaml reporting line),
+# with the table names as they are in the gold folder (dim_employee and dim_location; the config calls them dim_emp
+# and dim_loc). It changes nothing by itself: the reviewed config stays as it is.
+#
+# Do NOT run onboard --force on this workspace: it would replace the reviewed config (59 metrics, 11 rules).
+
+main: fact_login                          # one row per policy logged; its date decides "today"
+
+dates:
+  fact_login: login_date                  # the business date: every metric counts on it
+  fact_target: target_month               # monthly targets (the full month's target)
+  fact_persistency: due_date              # persistency counts on the date the premium fell due
+
+links:                                    # child table.column: master table.key
+  fact_login.business_code: dim_employee.business_code       # who logged it
+  fact_login.product_id: dim_product.product_id
+  fact_login.partner_id: dim_partner.partner_id               # the customer
+  fact_target.business_code: dim_employee.business_code
+  fact_persistency.business_code: dim_employee.business_code # the person credited with the sale
+  fact_persistency.product_id: dim_product.product_id
+  dim_employee.branch_location: dim_location.branch_location # the person's branch, state, region
+
+reporting_line:
+  dim_employee: manager_id                # who reports to whom
+
+# Gold also holds the gold model's helper tables (bridge_emp_hierarchy, bridge_team, dim_employee_chain,
+# dim_sales_manager_flat, dim_date). Central does not read them, so nothing else is guessed:
+guess_others: false
+not_links: []
