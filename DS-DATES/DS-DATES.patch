@@ -1,0 +1,461 @@
+--- a/DataSense_Central/dsc/source.py
++++ b/DataSense_Central/dsc/source.py
+@@ -55,8 +55,17 @@
+         return self
+ 
+     def latest_date(self) -> date:
++        """DS-DATES (2026-12-31): the latest date of the main fact on or before today (rows dated in the future, such
++        as due or renewal dates, don't move "today"); the latest date of all when every row is in the future."""
+         f = self.cfg.source.get("primary_fact") or self.cfg.facts[0]
+-        return self.tables[f][self.cfg.tables[f]["date"]].max().date()
++        d = self.tables[f][self.cfg.tables[f]["date"]]
++        upto = d[d <= pd.Timestamp(date.today())]
++        return (upto.max() if len(upto.dropna()) else d.max()).date()
++
++    def rows_after_today(self) -> int:
++        """DS-DATES: rows of the main fact dated after today (reported, never counted as "today")."""
++        f = self.cfg.source.get("primary_fact") or self.cfg.facts[0]
++        return int((self.tables[f][self.cfg.tables[f]["date"]] > pd.Timestamp(date.today())).sum())
+ 
+     # ------------------------------------------------------------------ derived columns
+     def add_derived(self, as_of: date) -> "Source":
+--- a/DataSense_Central/dsc/sql.py
++++ b/DataSense_Central/dsc/sql.py
+@@ -854,8 +854,21 @@
+         return pd.Timestamp(v).date()
+ 
+     def latest_date(self) -> date:
++        """DS-DATES (2026-12-31): the latest date of the main fact on or before today; the latest of all when every
++        row is in the future (see Source.latest_date)."""
+         f = self.cfg.source.get("primary_fact") or self.cfg.facts[0]
+-        return self._date_of(self.scalar(f"SELECT MAX({q(self.cfg.tables[f]['date'])}) FROM {self.rel('v__' + f)}"))
++        col, rel = q(self.cfg.tables[f]["date"]), self.rel("v__" + f)
++        upto = self.scalar(f"SELECT MAX({col}) FROM {rel} WHERE {col} <= {self.d.date(date.today())}")
++        if upto is None or pd.isna(upto):
++            upto = self.scalar(f"SELECT MAX({col}) FROM {rel}")
++        return self._date_of(upto)
++
++    def rows_after_today(self) -> int:
++        """DS-DATES: rows of the main fact dated after today."""
++        f = self.cfg.source.get("primary_fact") or self.cfg.facts[0]
++        col = q(self.cfg.tables[f]["date"])
++        n = self.scalar(f"SELECT COUNT(*) FROM {self.rel('v__' + f)} WHERE {col} > {self.d.date(date.today())}")
++        return int(n or 0)
+ 
+     def first_date(self) -> date:
+         f = self.cfg.source.get("primary_fact") or self.cfg.facts[0]
+--- a/DataSense_Central/dsc/run.py
++++ b/DataSense_Central/dsc/run.py
+@@ -254,15 +254,28 @@
+ 
+ 
+ # --------------------------------------------------------------------------- main
++class AfterDataError(ConfigError):
++    """DS-DATES (2026-12-31): a run asked for a date after the last date in the data. Not the configuration's fault,
++    so it never triggers the fallback to the last good version (or a rollback)."""
++
++
++def after_data_message(as_of, last) -> str:
++    return (f"the data ends on {last}, so a run for {as_of} would compare days with no data against the same days "
++            f"last month, and every unit would look like a drop. Run without a date (the latest date in the data), or "
++            f"with a date up to {last}. To run anyway: --allow-after-data")
++
++
+ def run(config_dir=None, as_of: date | str | None = None, store: Store | None = None,
+-        log=print, shadow: bool = True) -> dict:
++        log=print, shadow: bool = True, allow_after_data: bool = False) -> dict:
+     """One run. With an adopted config folder it uses the active approved version; if that fails, the run is tried
+     again with the last good version and, when that works, the failed version is rolled back automatically
+     (dsc/active_config.py). A successful run makes its version the last good one."""
+     from . import active_config
+     cfg = load(config_dir)
+     try:
+-        out = _run(cfg, as_of, store, log, shadow)
++        out = _run(cfg, as_of, store, log, shadow, allow_after_data)
++    except AfterDataError:
++        raise                                               # DS-DATES: the date, not the configuration
+     except Exception as e:
+         alt = last_good_instead(cfg)
+         if alt is None:
+@@ -270,7 +283,7 @@
+         log(f"  the run failed with config version {cfg.version} ({str(e)[:200]}); "
+             f"trying the last good version {alt.version}")
+         try:
+-            out = _run(alt, as_of, store, log, shadow)
++            out = _run(alt, as_of, store, log, shadow, allow_after_data)
+         except Exception:
+             raise e from None                           # not the configuration: report the first failure
+         active_config.rollback(cfg.config_dir, cfg.version, f"run failed: {str(e)[:250]}")
+@@ -358,7 +371,7 @@
+     return shadow_ins, pd.DataFrame(logged)
+ 
+ 
+-def _run(cfg: Config, as_of, store, log, shadow: bool = True) -> dict:
++def _run(cfg: Config, as_of, store, log, shadow: bool = True, allow_after_data: bool = False) -> dict:
+     t0 = time.perf_counter()
+     started = datetime.now()
+     errors, warns = validate(cfg)
+@@ -371,7 +384,13 @@
+     src = None
+     try:
+         src = open_source(cfg).load()
+-        as_of = pd.Timestamp(as_of).date() if as_of else src.latest_date()
++        last = src.latest_date()                          # DS-DATES: on or before today
++        as_of = pd.Timestamp(as_of).date() if as_of else last
++        if as_of > last and not allow_after_data:
++            raise AfterDataError(after_data_message(as_of, last))
++        future = src.rows_after_today() if hasattr(src, "rows_after_today") else 0
++        if future:
++            log(f"  note: {future:,} rows of the main fact are dated after today; \"today\" in the data is {last}")
+         run_row.update(as_of_date=as_of, run_id=f"{as_of:%Y%m%d}-{started:%H%M%S}")
+         src.add_derived(as_of)
+         fp = hashlib.sha1(json.dumps(src.fingerprint, sort_keys=True).encode()).hexdigest()[:12]
+--- a/DataSense_Central/dsc/__main__.py
++++ b/DataSense_Central/dsc/__main__.py
+@@ -212,17 +212,25 @@
+ 
+ 
+ def cmd_run(args) -> int:
+-    run(args.config, args.as_of)
++    run(args.config, args.as_of, allow_after_data=getattr(args, "allow_after_data", False))   # DS-DATES
+     return 0
+ 
+ 
+ def cmd_backfill(args) -> int:
+     """Every date in a range, written into one copy of the store and swapped in at the end (one copy for the
+     whole range, not one per date). A date that fails stops the backfill; the dates before it are kept."""
++    allow = getattr(args, "allow_after_data", False)    # DS-DATES: refuse before any date is run
++    if not allow:
++        from .run import AfterDataError, after_data_message
++        from .source import open_source
++        last = open_source(load(args.config)).load().latest_date()
++        if pd.Timestamp(args.date_to).date() > last:
++            raise AfterDataError(after_data_message(args.date_to, last).replace("a run for", "a backfill up to"))
+     store = Store(load(args.config).store_settings(), swap=True)
+     try:
+         for d in pd.date_range(args.date_from, args.date_to, freq="D"):
+-            run(args.config, d.date(), store=store, shadow=False)   # shadow rules count daily runs only
++            run(args.config, d.date(), store=store, shadow=False,   # shadow rules count daily runs only
++                allow_after_data=allow)
+     finally:
+         store.close()
+     return 0
+@@ -401,9 +409,12 @@
+                     help="measure one link, e.g. fact_login.EMP=dim_emp.EMP")
+     r = sub.add_parser("run")
+     r.add_argument("--as-of", default=None)
++    r.add_argument("--allow-after-data", action="store_true",                                   # DS-DATES
++                   help="run even when --as-of is after the last date in the data (insights will be misleading)")
+     b = sub.add_parser("backfill")
+     b.add_argument("--from", dest="date_from", required=True)
+     b.add_argument("--to", dest="date_to", required=True)
++    b.add_argument("--allow-after-data", action="store_true", help="as for run")              # DS-DATES
+     s = sub.add_parser("show")
+     s.add_argument("--as-of", default=None)
+     s.add_argument("--type", default=None)
+--- a/DataSense_Central/dsc/onboard.py
++++ b/DataSense_Central/dsc/onboard.py
+@@ -86,6 +86,18 @@
+     monthly: bool = False
+     role: str = "dim"         # dim | fact
+     sampled: bool = False     # profiled from the first MAX_PROFILE_ROWS rows only
++    future: float = 0.0       # DS-DATES: share of its date column after today (a fact only)
++
++
++FUTURE_FACT = 0.05            # DS-DATES: a fact with more of its rows dated after today is pointed out in REVIEW.md
++
++
++def future_share(t: "Table") -> float:
++    """DS-DATES: the share of a table's dates that fall after today (due dates, renewals, plans)."""
++    if not t.date:
++        return 0.0
++    d = pd.to_datetime(t.df[t.date], errors="coerce").dropna()
++    return float((d > pd.Timestamp(date.today())).mean()) if len(d) else 0.0
+ 
+ 
+ def profile(df: pd.DataFrame) -> dict:
+@@ -264,6 +276,21 @@
+     return parent
+ 
+ 
++def main_notes(tables: list[Table], main: Table) -> list[str]:
++    """DS-DATES: which fact is the main one and why, and which facts are dated into the future (information only:
++    the choice itself is unchanged, the fact with the most rows unless main: / --main names one)."""
++    facts = [t for t in tables if t.role == "fact"]
++    for t in facts:
++        t.future = future_share(t)
++    out = [f"main fact: `{main.name}` ({len(main.df):,} rows read): its date `{main.date}` decides \"today\" "
++           "(the latest date on or before today). Change it with `main:` in relationships.yaml"]
++    out += [f"`{t.name}` has {t.future:.0%} of its rows dated after today (`{t.date}`)"
++            + (": it is the main fact. If it is not the table your business is counted on, set main: in "
++               "relationships.yaml (or --main)" if t is main else "")
++            for t in facts if t.future > FUTURE_FACT]
++    return out
++
++
+ def structure(tables: list[Table], relationships: dict | None = None, main: str | None = None,
+               min_match: float | None = None) -> dict:
+     """DS-LINKS: keys, dates, links, reporting lines and the main fact: declared ones (relationships.yaml) as given,
+@@ -295,6 +322,7 @@
+     declared = set(d_joins) | {f"{t}.{c}" for t, c in d_trees.items()}
+     return {"joins": joins, "trees": trees, "join_match": join_match, "min_match": min_match, "main": main_t,
+             "main_problem": main_problem, "declared": declared, "problems": problems, "link_notes": link_notes,
++            "main_notes": main_notes(tables, main_t) if main_t else [],                       # DS-DATES
+             "link_report": lk.report(tables, joins, trees, min_match, declared, join_match,
+                                      excluded=set(rel.get("not_links") or []),
+                                      guessing=rel.get("guess_others", True))}
+@@ -316,6 +344,7 @@
+     joins, trees, join_match, min_match = st["joins"], st["trees"], st["join_match"], st["min_match"]
+     main, declared, link_report, link_notes = st["main"], st["declared"], st["link_report"], st["link_notes"]
+     notes: list[str] = []
++    notes += main_notes(tables, main)                                # DS-DATES: why this main fact
+     reach = reachable(main.name, joins)
+ 
+     # ---------------- source.yaml
+--- a/DataSense_Central/ui/console.py
++++ b/DataSense_Central/ui/console.py
+@@ -195,15 +195,33 @@
+         except FileNotFoundError:
+             return ""
+ 
+-    def start_run(self, as_of: str | None = None, by: str | None = None) -> Job:
+-        args = ["run"] + (["--as-of", as_of] if as_of else [])
++    def data_last_date(self) -> str | None:
++        """DS-DATES: the last date in the data (main fact, on or before today); None when it can't be read."""
++        try:
++            return str(self.qe.latest_date())
++        except Exception:                                   # no data yet, a broken config: the page still opens
++            return None
++
++    def _after_data(self, day: str, allow: bool) -> None:
++        last = self.data_last_date()
++        if day and last and not allow and pd.Timestamp(day).date() > pd.Timestamp(last).date():
++            from dsc.run import after_data_message
++            raise ValueError(after_data_message(day, last).replace("--allow-after-data",
++                                                                   "allow_after_data (API) or --allow-after-data"))
++
++    def start_run(self, as_of: str | None = None, by: str | None = None, allow_after_data: bool = False) -> Job:
++        self._after_data(as_of, allow_after_data)                    # DS-DATES
++        args = ["run"] + (["--as-of", as_of] if as_of else []) + (["--allow-after-data"] if allow_after_data else [])
+         return self._launch("run", f"run {as_of or 'latest date'}", args, by)
+ 
+-    def start_backfill(self, date_from: str, date_to: str, by: str | None = None) -> Job:
++    def start_backfill(self, date_from: str, date_to: str, by: str | None = None,
++                       allow_after_data: bool = False) -> Job:
+         if pd.Timestamp(date_to) < pd.Timestamp(date_from):
+             raise ValueError("the end date is before the start date")
++        self._after_data(date_to, allow_after_data)                  # DS-DATES
+         return self._launch("backfill", f"backfill {date_from} to {date_to}",
+-                            ["backfill", "--from", date_from, "--to", date_to], by)
++                            ["backfill", "--from", date_from, "--to", date_to]
++                            + (["--allow-after-data"] if allow_after_data else []), by)
+ 
+     # ================================================================== 2. INSIGHTS
+     def insights(self, as_of: str, insight_ids=None, entity_types=None, direction=None, periods=None,
+--- a/DataSense_Central/ui/datamodel.py
++++ b/DataSense_Central/ui/datamodel.py
+@@ -80,7 +80,7 @@
+                    "text": src, "saved": self.rel_path.exists(), "file": str(self.rel_path),
+                    "trying": text is not None, "from_config": from_config, "doc": rel or {}},
+                "main": st["main"].name if st["main"] else None, "main_problem": st["main_problem"],
+-               "problems": st["problems"], "notes": st["link_notes"], "min_match": st["min_match"],
++               "problems": st["problems"], "notes": st["main_notes"] + st["link_notes"], "min_match": st["min_match"],
+                "made": st["link_report"]["made"], "refused": st["link_report"]["refused"],
+                "keys": st["link_report"]["keys"], "tables": []}
+         if from_config:                                   # these links are the configuration's, not a person's file
+--- a/DataSense_Central/console_api/app.py
++++ b/DataSense_Central/console_api/app.py
+@@ -335,7 +335,8 @@
+         if sm:
+             summary.update(total=sm["total"], bad=sm["bad"], good=sm["good"], new=sm["new"],
+                            by_insight=table(sm["by_insight"]), by_entity_type=table(sm["by_entity_type"]))
+-        return {"summary": summary, "history": table(history), "job": job_of(c)}
++        return {"summary": summary, "history": table(history), "job": job_of(c),
++                "data_last_date": c.data_last_date()}                   # DS-DATES
+ 
+     @app.get("/api/v1/ds/{ds}/job", response_model=M.Job, tags=["Runs"], summary="The console's run or backfill")
+     def job(ds: str, u: dict = Depends(signed_in)):
+@@ -353,12 +354,13 @@
+     @app.post("/api/v1/ds/{ds}/runs", response_model=M.Job, tags=["Runs"], summary="Start a run (editors)")
+     def start_run(ds: str, body: M.RunIn, u: dict = Depends(editor)):
+         return launch(ds, u, f"started run {body.as_of or 'latest date'}",
+-                      lambda c: c.start_run(body.as_of, by=u["username"]))
++                      lambda c: c.start_run(body.as_of, by=u["username"], allow_after_data=body.allow_after_data))
+ 
+     @app.post("/api/v1/ds/{ds}/backfill", response_model=M.Job, tags=["Runs"], summary="Start a backfill (editors)")
+     def start_backfill(ds: str, body: M.BackfillIn, u: dict = Depends(editor)):
+         return launch(ds, u, f"started backfill {body.date_from} to {body.date_to}",
+-                      lambda c: c.start_backfill(body.date_from, body.date_to, by=u["username"]))
++                      lambda c: c.start_backfill(body.date_from, body.date_to, by=u["username"],
++                                                 allow_after_data=body.allow_after_data))
+ 
+     # ------------------------------------------------------------------ insights
+     COLUMNS = ["score", "direction", "title", "period", "entity_type", "entity_name", "entity_id", "label",
+--- a/DataSense_Central/console_api/models.py
++++ b/DataSense_Central/console_api/models.py
+@@ -80,16 +80,19 @@
+     summary: Summary
+     history: Table
+     job: Job
++    data_last_date: Optional[str] = None       # DS-DATES: no run date may be later (unless allow_after_data)
+ 
+ 
+ class RunIn(BaseModel):
+     as_of: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$",
+                                  description="a date (YYYY-MM-DD); empty: the latest date in the data")
++    allow_after_data: bool = False             # DS-DATES: a date after the last data date is refused unless true
+ 
+ 
+ class BackfillIn(BaseModel):
+     date_from: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+     date_to: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
++    allow_after_data: bool = False             # DS-DATES
+ 
+ 
+ class InsightsPage(BaseModel):
+--- a/DataSense_Central/console_web/src/pages/Runs.jsx
++++ b/DataSense_Central/console_web/src/pages/Runs.jsx
+@@ -52,6 +52,9 @@
+   const [one, setOne] = useState("");
+   const [from, setFrom] = useState("");
+   const [to, setTo] = useState("");
++  // DS-DATES: no run date after the last date in the data (it would compare days with no data and show false drops)
++  const dataLast = page.data?.data_last_date || "";
++  const after = (d) => !!(d && dataLast && d > dataLast);
+   useEffect(() => {
+     if (latest) {
+       setOne((v) => v || latest);
+@@ -122,20 +125,23 @@
+         <div className="starts">
+           <Start title="Run now" label="Run now" disabled={!!blocked} why={blocked}
+                  onStart={() => start("runs", {})}>
+-            <span className="muted small">The latest date in the data{latest ? ` (stored: ${latest})` : ""}.</span>
++            <span className="muted small">The latest date in the data{dataLast ? `: ${dataLast}` : ""}{latest ? ` (stored: ${latest})` : ""}.</span>
+           </Start>
+-          <Start title="One date" label="Run for this date" disabled={!!blocked || !one} why={blocked}
++          <Start title="One date" label="Run for this date" disabled={!!blocked || !one || after(one)}
++                 why={blocked || (after(one) ? `The data ends on ${dataLast}: choose a date up to it.` : "")}
+                  onStart={() => start("runs", { as_of: one })}>
+             <label className="field"><span>Date</span>
+-              <input type="date" value={one} onChange={(e) => setOne(e.target.value)} /></label>
++              <input type="date" value={one} max={dataLast || undefined} onChange={(e) => setOne(e.target.value)} /></label>
++            {dataLast && <span className="muted small">Up to {dataLast}, the last date in the data.</span>}
+           </Start>
+-          <Start title="Backfill" label="Backfill" disabled={!!blocked || !from || !to} why={blocked}
++          <Start title="Backfill" label="Backfill" disabled={!!blocked || !from || !to || after(to)}
++                 why={blocked || (after(to) ? `The data ends on ${dataLast}: end the backfill on or before it.` : "")}
+                  onStart={() => start("backfill", { date_from: from, date_to: to })}>
+             <div className="row">
+               <label className="field grow"><span>From</span>
+-                <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
++                <input type="date" value={from} max={dataLast || undefined} onChange={(e) => setFrom(e.target.value)} /></label>
+               <label className="field grow"><span>To</span>
+-                <input type="date" value={to} onChange={(e) => setTo(e.target.value)} /></label>
++                <input type="date" value={to} max={dataLast || undefined} onChange={(e) => setTo(e.target.value)} /></label>
+             </div>
+           </Start>
+         </div>
+--- a/DataSense_Central/tests/test_dates.py
++++ b/DataSense_Central/tests/test_dates.py
+@@ -0,0 +1,101 @@
++"""DS-DATES (2026-12-31): runs never go past the data, and future-dated rows don't move "today". The main fact is
++still the one with the most rows (main: in relationships.yaml names another); a future-dated main fact is pointed
++out. The rules read only dates, row counts and today's date: no dataset is named."""
++from __future__ import annotations
++
++import datetime as dt
++from argparse import Namespace
++
++import pandas as pd
++import pytest
++import yaml
++
++from dsc.config import load
++from dsc.onboard import draft, load_tables, structure, write
++from dsc.run import AfterDataError, run
++from dsc.source import open_source
++from dsc.store import Store
++
++from .asgi import Client
++from .test_links import REL, make
++
++TODAY = dt.date.today()
++
++
++@pytest.fixture(scope="module")
++def gold(tmp_path_factory):
++    d = make(tmp_path_factory.mktemp("dates") / "gold", False)
++    # the logins end before today, whatever day the tests run; persistency runs two years ahead of today
++    f = pd.read_parquet(d / "fact_login.parquet")
++    f["LOGIN_DATE"] = f["LOGIN_DATE"] - (f["LOGIN_DATE"].max() - pd.Timestamp(TODAY - dt.timedelta(days=10)))
++    f.to_parquet(d / "fact_login.parquet")
++    p = pd.read_parquet(d / "fact_persistency.parquet")
++    p["DUE_DATE"] = p["DUE_DATE"] - (p["DUE_DATE"].max() - pd.Timestamp(TODAY + dt.timedelta(days=640)))
++    p.to_parquet(d / "fact_persistency.parquet")
++    return d
++
++
++def test_the_main_fact_rule_is_unchanged_and_a_future_dated_one_is_pointed_out(gold):
++    st = structure(load_tables(gold))
++    assert st["main"].name == "fact_persistency"            # the most rows, as before
++    assert any("fact_persistency` has" in n and "it is the main fact" in n and "set main:" in n
++               for n in st["main_notes"])
++    st = structure(load_tables(gold), {"main": "fact_login"})
++    assert st["main"].name == "fact_login"                  # named in relationships.yaml
++    assert not any("it is the main fact" in n for n in st["main_notes"])
++
++
++@pytest.mark.parametrize("engine", ["pandas", "duckdb"])
++def test_today_is_the_latest_date_on_or_before_today(gold, tmp_path, engine):
++    pytest.importorskip("duckdb") if engine == "duckdb" else None
++    ws = tmp_path / "ws"
++    write(draft(gold, ws, "All", relationships={**REL, "main": "fact_persistency"}), ws)
++    src_yaml = ws / "config" / "source.yaml"
++    doc = yaml.safe_load(src_yaml.read_text(encoding="utf-8"))
++    doc["compute"] = {"engine": engine}
++    src_yaml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
++    src = open_source(load(ws / "config")).load()
++    last = src.latest_date()
++    assert last <= TODAY
++    assert src.rows_after_today() > 0
++
++
++def test_a_run_after_the_data_is_refused_and_never_rolls_back(gold, tmp_path, capsys):
++    from dsc.__main__ import cmd_backfill, cmd_config
++    ws = tmp_path / "ws"
++    write(draft(gold, ws, "All", relationships=REL), ws)
++    cfg_dir = ws / "config"
++    assert cmd_config(Namespace(config=str(cfg_dir), action="adopt", by="tester", reason="test")) == 0
++    pointer = (ws / "config.approved" / "ACTIVE.yaml").read_text(encoding="utf-8")
++    last = TODAY - dt.timedelta(days=10)
++    store = Store("sqlite", str(tmp_path / "s.sqlite"))
++    with pytest.raises(AfterDataError, match=f"the data ends on {last}"):
++        run(str(cfg_dir), last + dt.timedelta(days=5), store=store, log=lambda *a: None)
++    assert (ws / "config.approved" / "ACTIVE.yaml").read_text(encoding="utf-8") == pointer   # nothing rolled back
++    out = run(str(cfg_dir), last, store=store, log=lambda *a: None)                  # the last date: fine
++    assert str(out["as_of"]) == str(last)
++    run(str(cfg_dir), last + dt.timedelta(days=2), store=store, log=lambda *a: None, allow_after_data=True)
++    with pytest.raises(AfterDataError, match="a backfill up to"):
++        cmd_backfill(Namespace(config=str(cfg_dir), date_from=str(last), date_to=str(last + dt.timedelta(days=3)),
++                               allow_after_data=False))
++
++
++def test_the_console_refuses_and_shows_the_last_date(gold, tmp_path):
++    from console_api.app import create_app
++    from console_api.users import Users
++    ws = tmp_path / "workspaces" / "real"
++    write(draft(gold, ws, "All", relationships=REL), ws)
++    users = Users(str(tmp_path / "users.yaml"))
++    users.add("ow", "OW", "owner", password="Console12345")
++    users._change("ow", lambda u, k: u[k].update(must_change=False))
++    app = create_app({"users_file": str(tmp_path / "users.yaml"), "activity_file": str(tmp_path / "a.jsonl")},
++                     spaces={"real": ws / "config"}, web_dir=tmp_path / "web")
++    c = Client(app)
++    h = {"X-DataSense-Console": "1"}
++    assert c.post("/api/v1/login", {"username": "ow", "password": "Console12345"}, headers=h).status_code == 200
++    last = str(TODAY - dt.timedelta(days=10))
++    assert c.get("/api/v1/ds/real/runs").json()["data_last_date"] == last
++    r = c.post("/api/v1/ds/real/runs", {"as_of": str(TODAY)}, headers=h)
++    assert r.status_code == 400 and f"the data ends on {last}" in r.json()["error"]["message"]
++    r = c.post("/api/v1/ds/real/backfill", {"date_from": last, "date_to": str(TODAY)}, headers=h)
++    assert r.status_code == 400
